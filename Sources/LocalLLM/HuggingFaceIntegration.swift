@@ -52,7 +52,10 @@ public struct FlatCacheDownloader: Downloader {
             return flat
         }
 
-        let client = HubClient()
+        // No hub cache: files go straight to the flat directory. The default
+        // cache would keep a second full copy of every model under
+        // ~/.cache/huggingface/hub that nothing ever loads from.
+        let client = HubClient(cache: nil)
         let rev = revision ?? "main"
         let entries: [Git.TreeEntry]
         do {
