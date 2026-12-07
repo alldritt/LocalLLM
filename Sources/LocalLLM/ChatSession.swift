@@ -14,6 +14,11 @@ private final class ToolLoopState: @unchecked Sendable {
     /// the next pass's chat-template render will *replace* them with the same
     /// content rendered into the assistant turn, so they line up identically.
     var consumedInputTokens: Int = 0
+    /// Exactly the tokens in `cache`, when known: every prompt token processed and every
+    /// generated token (the iterator feeds each token it returns, end-of-turn included).
+    /// Nil after loading a warm prefix cache or a forced sign-off, where only
+    /// `consumedInputTokens` is known.
+    var cachedTokens: [Int]?
 }
 
 /// Errors surfaced from `ChatSession.streamResponse`.
@@ -82,6 +87,7 @@ public actor ChatSession {
     public func invalidateCache() {
         cacheState.cache = nil
         cacheState.consumedInputTokens = 0
+        cacheState.cachedTokens = nil
     }
 
     public func append(_ message: ChatMessage) {
@@ -565,7 +571,9 @@ public actor ChatSession {
             // Figure out what the iterator should actually process this pass.
             // If the cache already holds a prefix matching the front of this
             // pass's tokens, skip those — pass eats only the new tail.
-            let fullTokens: MLXArray = fullInput.text.tokens
+            // Flattened: vision-language processors (a model loaded through
+            // VLMModelFactory) return a [1, N] batch, text processors [N].
+            let fullTokens: MLXArray = fullInput.text.tokens.flattened()
             let totalCount = fullTokens.dim(-1)
 
             // Context-window enforcement. Throw before allocating a fresh cache
@@ -579,17 +587,36 @@ public actor ChatSession {
                 )
             }
 
-            let consumed = state.consumedInputTokens
+            let fullIDs = fullTokens.asArray(Int32.self).map(Int.init)
+            var consumed = state.consumedInputTokens
+            if state.cache != nil, let cached = state.cachedTokens {
+                if let aligned = Self.alignedLength(cached: cached, new: fullIDs) {
+                    consumed = aligned
+                } else if let cache = state.cache, let common = Self.trimmedLength(cache, cached: cached, new: fullIDs) {
+                    consumed = common
+                    state.cachedTokens = Array(cached.prefix(common))
+                } else {
+                    state.cache = nil
+                    consumed = 0
+                }
+            }
             let canReuse = state.cache != nil && consumed > 0 && consumed < totalCount
             prefixCacheLog.debug("singlePass consumed=\(consumed) totalCount=\(totalCount) canReuse=\(canReuse, privacy: .public)")
 
             let iterInput: LMInput
+            var processed: [Int]
             if canReuse {
                 let tail = fullTokens[consumed ..< totalCount]
                 iterInput = LMInput(text: LMInput.Text(tokens: tail))
+                processed = (state.cachedTokens ?? Array(fullIDs.prefix(consumed))) + fullIDs[consumed...]
             } else {
+                processed = fullIDs
                 state.cache = context.model.newCache(parameters: parameters)
-                iterInput = fullInput
+                // Tokens only: a vision-language processor also returns an attention
+                // mask, which mlx-swift-lm 3.31's text-only Gemma 4 path mishandles
+                // (upstream drops it, #700). Chat here is text-only, and the model
+                // builds its own causal mask.
+                iterInput = LMInput(text: LMInput.Text(tokens: fullTokens))
             }
             let cache = state.cache!
 
@@ -630,6 +657,7 @@ public actor ChatSession {
                 )
 
                 for token in iterator {
+                    processed.append(token)   // already fed to the model, see cachedTokens
                     if Task.isCancelled { break }
                     if promptTime == 0 {
                         let now = Date.timeIntervalSinceReferenceDate
@@ -682,6 +710,7 @@ public actor ChatSession {
             // we just rendered + the tokens we generated. The next pass will re-render
             // a *longer* transcript whose prefix matches up through `totalCount + N`.
             state.consumedInputTokens = totalCount + generationTokenCount
+            state.cachedTokens = processed
 
             let generationTime = Date.timeIntervalSinceReferenceDate - generationStart
             let info = GenerateCompletionInfo(
@@ -742,7 +771,7 @@ public actor ChatSession {
                     additionalContext: ["enable_thinking": enableThinking]
                 )
             )
-            let renderedTokens: MLXArray = fullInput.text.tokens
+            let renderedTokens: MLXArray = fullInput.text.tokens.flattened()  // see singlePass
             let renderedCount = renderedTokens.dim(-1)
             let prefillIDs = context.tokenizer.encode(text: prefill, addSpecialTokens: false)
             if renderedCount + prefillIDs.count > promptBudget {
@@ -804,6 +833,7 @@ public actor ChatSession {
 
             // The cache now holds: full render + prefill + generated completion.
             state.consumedInputTokens = renderedCount + prefillIDs.count + generated
+            state.cachedTokens = nil
 
             let value = String(completion.prefix(while: { $0 != "\"" }))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -876,6 +906,44 @@ public actor ChatSession {
             i = text.index(after: i)
         }
         return nil
+    }
+
+    /// How many of `new`'s tokens the cache already holds, when `cached` is `new`'s start
+    /// apart from short blocks of extra tokens. Chat templates render a reply's start
+    /// differently while generating than in history: Gemma 4 and Qwen 3 open the reply
+    /// with an empty thinking block that history leaves out. The cache keeps what the
+    /// model actually saw, and only `new`'s remaining tokens are fed. Nil when the two
+    /// differ some other way.
+    static func alignedLength(cached: [Int], new: [Int], maxInsertion: Int = 32) -> Int? {
+        // Walk both; where they differ, skip a short block of cached tokens (one per
+        // earlier reply) if the tokens after it carry on matching `new`.
+        let lookahead = 8
+        var i = 0, j = 0
+        while i < cached.count {
+            if j < new.count, cached[i] == new[j] {
+                i += 1
+                j += 1
+                continue
+            }
+            guard j < new.count, let skip = (1 ... maxInsertion).first(where: { k in
+                let resume = i + k
+                guard resume < cached.count else { return false }
+                let n = min(lookahead, cached.count - resume, new.count - j)
+                return n > 0 && cached[resume ..< resume + n].elementsEqual(new[j ..< j + n])
+            }) else { return nil }
+            i += skip
+        }
+        return j
+    }
+
+    /// Trims `cache` back to the tokens it shares with `new`, returning how many remain,
+    /// or nil when some layer's cache can't be trimmed (a rotating window that has wrapped).
+    static func trimmedLength(_ cache: [KVCache], cached: [Int], new: [Int]) -> Int? {
+        let common = zip(cached, new).prefix { $0 == $1 }.count
+        let excess = cached.count - common
+        guard common > 0, cache.allSatisfy(\.isTrimmable) else { return nil }
+        for layer in cache where layer.trim(excess) != excess { return nil }
+        return common
     }
 
     /// Returns the composed system message content (preamble + chat's system prompt)

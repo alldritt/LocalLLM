@@ -31,6 +31,7 @@ let package = Package(
                 .product(name: "MLXRandom", package: "mlx-swift", condition: .when(platforms: [.macOS])),
                 .product(name: "MLXLLM", package: "mlx-swift-lm", condition: .when(platforms: [.macOS])),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm", condition: .when(platforms: [.macOS])),
+                .product(name: "MLXVLM", package: "mlx-swift-lm", condition: .when(platforms: [.macOS])),
                 .product(name: "HuggingFace", package: "swift-huggingface", condition: .when(platforms: [.macOS])),
                 .product(name: "Tokenizers", package: "swift-transformers", condition: .when(platforms: [.macOS]))
             ]

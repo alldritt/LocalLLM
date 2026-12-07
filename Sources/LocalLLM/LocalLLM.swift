@@ -3,6 +3,8 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXLMCommon
+import MLXNN
+import MLXVLM
 
 public struct ModelPreset: Sendable, Identifiable, Hashable {
     public let id: String              // HuggingFace repo ID
@@ -201,14 +203,34 @@ public actor LocalLLM {
 
         do {
             let modelConfig = ModelConfiguration(id: configuration.modelID)
-            let loaded = try await LLMModelFactory.shared.loadContainer(
-                from: FlatCacheDownloader(),
-                using: TransformersTokenizerLoader(),
-                configuration: modelConfig
-            ) { p in
+            let progressHandler: @Sendable (Progress) -> Void = { p in
                 let fraction = p.fractionCompleted
                 Task { [weak self] in
                     await self?.bumpFraction(fraction)
+                }
+            }
+            let loaded: ModelContainer
+            do {
+                loaded = try await LLMModelFactory.shared.loadContainer(
+                    from: FlatCacheDownloader(),
+                    using: TransformersTokenizerLoader(),
+                    configuration: modelConfig,
+                    progressHandler: progressHandler
+                )
+            } catch let original where Self.isArchitectureMismatch(original) {
+                // Some checkpoints only load through the vision-language models, such as
+                // Gemma 4 26B-A4B in mlx-swift-lm 3.31, whose text-only Gemma 4 lacks the
+                // mixture-of-experts layers. They run text-only chat just the same. If that
+                // fails too, report the original error.
+                do {
+                    loaded = try await VLMModelFactory.shared.loadContainer(
+                        from: FlatCacheDownloader(),
+                        using: TransformersTokenizerLoader(),
+                        configuration: modelConfig,
+                        progressHandler: progressHandler
+                    )
+                } catch {
+                    throw original
                 }
             }
 
@@ -229,6 +251,14 @@ public actor LocalLLM {
             progress?(state)
             throw error
         }
+    }
+
+    /// The text-only model factory doesn't know the architecture, or knows it without some
+    /// of the checkpoint's layers: errors worth retrying with `VLMModelFactory`.
+    private static func isArchitectureMismatch(_ error: Error) -> Bool {
+        if error is UpdateError { return true }
+        if case ModelFactoryError.unsupportedModelType = error { return true }
+        return false
     }
 
     public func updateConfiguration(_ update: @Sendable (inout Configuration) -> Void) {
